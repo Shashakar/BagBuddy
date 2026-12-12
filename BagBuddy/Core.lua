@@ -199,16 +199,66 @@ function ns.InMyGroup(key)
 	return GroupNames()[Bare(key)] or false
 end
 
--- Buddies to show: everyone in our group who runs BagBuddy, or when we're not grouped (or
--- `all`), everyone we have bags for
+-- Buddies to show: only the ones in our group right now. Everyone else's bags stay saved, but
+-- nothing about them shows in tooltips or the window until we group up again. `all` lists
+-- everyone we have bags for (/bud list).
 function ns.PeerList(all)
 	local list = {}
-	local grouped = not all and IsInGroup and IsInGroup()
+	local grouped = IsInGroup and IsInGroup()
+	if not all and not grouped then return list end
 	for key, peer in pairs(ns.db.peers) do
-		if peer.snap and not ns.IsMe(key) and (not grouped or ns.InMyGroup(key)) then table.insert(list, key) end
+		if peer.snap and not ns.IsMe(key) and (all or ns.InMyGroup(key)) then table.insert(list, key) end
 	end
 	table.sort(list)
 	return list
+end
+
+-- How many buddies we have bags for, grouped or not
+function ns.SavedCount()
+	local n = 0
+	for key, peer in pairs(ns.db.peers) do
+		if peer.snap and not ns.IsMe(key) then n = n + 1 end
+	end
+	return n
+end
+
+-- One character can reach us under more than one name: addon messages name the sender
+-- "Name-Server", and the server part can change (Forever moves characters between servers,
+-- as after a level-up). The character name is what matters, so fold every other key with the
+-- same character name (and class, when both are known) into `key`, keeping the newest data.
+local function SameCharacter(a, b, peerA, peerB)
+	if a == b or Bare(a) ~= Bare(b) then return false end
+	local classA = peerA and peerA.snap and peerA.snap.class
+	local classB = peerB and peerB.snap and peerB.snap.class
+	return not (classA and classB and classA ~= classB)
+end
+
+function ns.MergePeer(key)
+	local peer = ns.db.peers[key] or {}
+	ns.db.peers[key] = peer
+	for other, data in pairs(ns.db.peers) do
+		if SameCharacter(key, other, peer, data) then
+			local newer = (data.time or 0) > (peer.time or 0)
+			for field, value in pairs(data) do
+				if peer[field] == nil or (newer and field ~= "partner") then peer[field] = value end
+			end
+			peer.partner = peer.partner or data.partner
+			ns.db.peers[other] = nil
+		end
+	end
+	return peer
+end
+
+-- Fold saved duplicates together once at load, keeping the key we heard from most recently
+local function MergeAll()
+	local keys = {}
+	for key in pairs(ns.db.peers) do table.insert(keys, key) end
+	table.sort(keys, function(a, b)
+		return (ns.db.peers[a].time or 0) > (ns.db.peers[b].time or 0)
+	end)
+	for _, key in ipairs(keys) do
+		if ns.db.peers[key] then ns.MergePeer(key) end
+	end
 end
 
 function ns.Ago(time)
@@ -265,6 +315,7 @@ ns.On("ADDON_LOADED", function(name)
 		if ns.IsMe(key) or (not ns.db.fixedNames and not peer.snap) then ns.db.peers[key] = nil end
 	end
 	ns.db.fixedNames = true
+	MergeAll()
 end)
 
 ns.On("PLAYER_LOGIN", function()
@@ -282,11 +333,11 @@ local function OnOff(value) return value and "|cff00ff00on|r" or "|cffff4040off|
 
 local function Help()
 	ns.Print("commands:")
-	print("  /bud  - open or close the BagBuddy window")
+	print("  /bud  - open or close the BagBuddy window (or set a key: Key Bindings > AddOns > BagBuddy)")
 	print("  /bud sync  - ask everyone for fresh bags now")
 	print("  /bud add <name>  - sync with this character even when you're not grouped (they must be on your friends list)")
 	print("  /bud forget <name>  - forget a character and their bags")
-	print("  /bud list  - who you have bags for")
+	print("  /bud list  - who you have bags saved for (they only show in tooltips and the window while you're grouped)")
 	print("  /bud role <name> <auto|strength|agility|ranged|caster|healer|tank|bear>  - how to judge upgrades for them")
 	print("  /bud tips  - upgrade lines in item tooltips on or off")
 	print("  /bud debug  - extra chat output")
@@ -328,7 +379,7 @@ SlashCmdList.BAGBUDDY = function(msg)
 		end
 		ns.db.peers[full] = ns.db.peers[full] or {}
 		ns.db.peers[full].partner = true
-		ns.Print(("%s added. You'll sync whenever you're grouped, or when they're online on your friends list."):format(ns.Short(full)))
+		ns.Print(("%s added. Their bags stay up to date while they're online on your friends list, and show up when you group."):format(ns.Short(full)))
 		ns.SyncAll(true)
 	elseif cmd == "forget" then
 		local key = ns.FindPeer(arg)
