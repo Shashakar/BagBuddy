@@ -222,17 +222,12 @@ local function Store(sender, hash, text)
 	if ns.Hash(text) ~= hash then ns.Debug("snapshot from " .. sender .. " didn't add up"); return end
 	local snap = ns.Decode(text)
 	if not snap then ns.Debug("couldn't read the snapshot from " .. sender); return end
-	local peer = ns.db.peers[sender] or {}
-	for key, other in pairs(ns.db.peers) do
-		if key ~= sender and ns.SamePlayer(key, sender) then
-			peer.role, peer.partner = peer.role or other.role, peer.partner or other.partner
-			ns.db.peers[key] = nil
-		end
-	end
-	ns.db.peers[sender] = peer
+	-- The same character under another name (server change after a level-up) becomes this one
+	local peer = ns.MergePeer(sender)
 	peer.snap, peer.hash, peer.time, peer.decoder = snap, hash, GetServerTime(), DECODER
 	peer.partner = true
-	if not told[sender] then
+	-- Only mention it while grouped with them; their bags are kept quietly otherwise
+	if not told[sender] and ns.InMyGroup(sender) then
 		told[sender] = true
 		ns.Print(("got %s's bags. Type /bud to look."):format(ns.Short(sender)))
 	end
@@ -241,8 +236,7 @@ end
 
 local function StoreRecipes(sender, hash, text)
 	if ns.Hash(text) ~= hash then ns.Debug("recipes from " .. sender .. " didn't add up"); return end
-	local peer = ns.db.peers[sender] or {}
-	ns.db.peers[sender] = peer
+	local peer = ns.MergePeer(sender)
 	peer.recipes, peer.rhash = ns.DecodeRecipes(text), hash
 	ns.RefreshViewer()
 end

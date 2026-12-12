@@ -2,14 +2,16 @@
 -- would be upgrades for them.
 local _, ns = ...
 
-local WIDTH, HEIGHT = 560, 620
+local WIDTH, HEIGHT = 500, 560          -- first-time size; drag the corner to resize
+local MIN_W, MIN_H, MAX_W, MAX_H = 420, 240, 900, 1100
+local HEADER, TABS, FOOTER = 28, 26, 20
 local SIZE, GAP, PER_ROW = 34, 4, 11
 
 local SLOT_NAMES = { "Head", "Neck", "Shoulder", "Shirt", "Chest", "Waist", "Legs", "Feet", "Wrist", "Hands",
 	"Ring", "Ring", "Trinket", "Trinket", "Back", "Main Hand", "Off Hand", "Ranged", "Tabard" }
 local SLOT_ORDER = { 1, 2, 3, 15, 5, 9, 10, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 4, 19 }
 
-local frame, scroll, content, title, info, search, modeButtons, emptyText
+local frame, scroll, content, title, footer, search, modeButtons, emptyText, summary, collapseButton
 local peerButtons, itemButtons, rows, labels, recipeRows, questRows = {}, {}, {}, {}, {}, {}
 local selected, mode = nil, "theirs"
 
@@ -147,7 +149,7 @@ local function Row(i)
 	local row = rows[i]
 	if row then return row end
 	row = CreateFrame("Frame", nil, content)
-	row:SetSize(WIDTH - 60, SIZE)
+	row:SetSize(200, SIZE)
 	row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
 	row.text:SetPoint("LEFT", SIZE + 8, 0)
 	row.text:SetPoint("RIGHT", 0, 0)
@@ -356,14 +358,13 @@ local function DrawTheirs(key)
 		local panel = CreateFrame("Frame", nil, content, BackdropTemplateMixin and "BackdropTemplate" or nil)
 		panel:SetFrameLevel(content:GetFrameLevel() + 1)
 		if panel.SetBackdrop then
-			panel:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-				edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
-			panel:SetBackdropColor(0.12, 0.09, 0.05, 0.9)
-			panel:SetBackdropBorderColor(0.6, 0.5, 0.35, 1)
+			panel:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
+			panel:SetBackdropColor(1, 1, 1, 0.03)
+			panel:SetBackdropBorderColor(1, 1, 1, 0.1)
 		else
 			local bg = panel:CreateTexture(nil, "BACKGROUND")
 			bg:SetAllPoints()
-			bg:SetColorTexture(0.12, 0.09, 0.05, 0.9)
+			bg:SetColorTexture(1, 1, 1, 0.03)
 		end
 		content.bagPanel = panel
 	end
@@ -376,27 +377,35 @@ local function DrawTheirs(key)
 	content:SetHeight(-y + 10)
 end
 
-local function DrawMine(key)
+-- Items in my bags that would be upgrades for them, best first. Soulbound ones can't be handed
+-- over, so they're no use to anyone else.
+local function MyUpgrades(key, filtered)
 	local mine = ns.ReadSelf()
 	local list = {}
 	for _, entry in ipairs(mine.bags) do
 		local result = ns.Compare(entry[1], key)
-		-- Soulbound items can't be handed over, so they're no use to anyone else
-		if not entry[3] and result and (result.status == "upgrade" or result.status == "pending") and Matches(entry[1]) then
+		if not entry[3] and result and (result.status == "upgrade" or result.status == "pending")
+			and (not filtered or Matches(entry[1])) then
 			table.insert(list, { entry = entry, result = result })
 		end
 	end
 	table.sort(list, function(a, b)
 		return (a.result.percent or 1000) > (b.result.percent or 1000)
 	end)
+	return list
+end
+
+local function DrawMine(key)
+	local list = MyUpgrades(key, true)
 	local y = Label(1, ("Items in your bags that would be upgrades for %s"):format(ns.Short(key)), -4)
 	if #list == 0 then
-		y = Label(2, "|cff999999None right now. Gear you pick up shows here when it would help.|r", y)
+		y = Label(2, "|cff999999Nothing right now. Gear you pick up shows here when it would help them.|r", y)
 	end
 	for n, row in ipairs(list) do
 		local frameRow = Row(n)
 		frameRow:ClearAllPoints()
 		frameRow:SetPoint("TOPLEFT", 4, y)
+		frameRow:SetWidth(content:GetWidth() - 8)
 		local button = ItemButton(n)
 		button:ClearAllPoints()
 		button:SetPoint("LEFT", frameRow, "LEFT", 0, 0)
@@ -694,56 +703,190 @@ local function DrawProfessions(key)
 	content:SetHeight(-y + 10)
 end
 
+---------------------------------------------------------------------------
+-- Header (who), tabs (what), footer (when)
+---------------------------------------------------------------------------
+
+local TAB_ORDER = { "theirs", "mine", "quests", "professions" }
+local TAB_NAMES = { theirs = "Gear & Bags", mine = "Upgrades", quests = "Quests", professions = "Professions" }
+
+local function ClassRGB(class)
+	local c = RAID_CLASS_COLORS and RAID_CLASS_COLORS[class or ""]
+	if c then return c.r, c.g, c.b end
+	return 0.4, 0.73, 1
+end
+
+-- A flat text button: a faint highlight on hover, an underline when it's the one picked
+local function Flat(parent, font)
+	local b = CreateFrame("Button", nil, parent)
+	b:SetHeight(22)
+	b.bg = b:CreateTexture(nil, "BACKGROUND")
+	b.bg:SetAllPoints()
+	b.bg:SetColorTexture(1, 1, 1, 0)
+	local hl = b:CreateTexture(nil, "HIGHLIGHT")
+	hl:SetAllPoints()
+	hl:SetColorTexture(1, 1, 1, 0.07)
+	b.line = b:CreateTexture(nil, "ARTWORK")
+	b.line:SetHeight(2)
+	b.line:SetPoint("BOTTOMLEFT", 4, 0)
+	b.line:SetPoint("BOTTOMRIGHT", -4, 0)
+	b.line:Hide()
+	b.label = b:CreateFontString(nil, "OVERLAY", font or "GameFontNormal")
+	b.label:SetPoint("CENTER", 0, 1)
+	b.SetLabel = function(self, text)
+		self.label:SetText(text)
+		self:SetWidth(math.ceil(self.label:GetStringWidth()) + 18)
+	end
+	b.SetActive = function(self, on, r, g, bl)
+		self.line:SetShown(on and true or false)
+		self.line:SetColorTexture(r or 1, g or 0.82, bl or 0, 1)
+		self.bg:SetColorTexture(1, 1, 1, on and 0.06 or 0)
+	end
+	return b
+end
+
+local function UpgradeCount(key)
+	local n = 0
+	for _, row in ipairs(MyUpgrades(key)) do
+		if row.result.status == "upgrade" and not row.result.level then n = n + 1 end
+	end
+	return n
+end
+
+local function ReadyCount(key)
+	local n = 0
+	for _, q in ipairs(ns.ReadyToTurnIn(key) or {}) do
+		if not ns.db.ignoredQuests[q.id] then n = n + 1 end
+	end
+	return n
+end
+
+-- One chip per buddy in the group, in their class color; the picked one is underlined
 local function DrawPeers()
 	local list = ns.PeerList()
-	if not selected or not ns.db.peers[selected] or not ns.db.peers[selected].snap then selected = list[1] end
-	local x = 12
+	local valid = false
+	for _, key in ipairs(list) do
+		if key == selected then valid = true end
+	end
+	if not valid then selected = list[1] end
+	local anchor = title
 	for i, key in ipairs(list) do
-		local button = peerButtons[i]
-		if not button then
-			button = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-			button:SetHeight(22)
-			button:SetScript("OnClick", function(self)
+		local chip = peerButtons[i]
+		if not chip then
+			chip = Flat(frame.header, "GameFontNormal")
+			chip:SetScript("OnClick", function(self)
 				selected = self.key
+				scroll:SetVerticalScroll(0)
 				ns.RefreshViewer(true)
 			end)
-			peerButtons[i] = button
+			chip:SetScript("OnEnter", function(self)
+				local peer = ns.db.peers[self.key]
+				local snap = peer and peer.snap
+				if not snap then return end
+				GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+				GameTooltip:SetText(ns.ClassColor(snap.class) .. ns.Short(self.key) .. "|r")
+				GameTooltip:AddLine(("Level %d %s, judged as %s"):format(snap.level or 0, ns.ClassName(snap.class),
+					ns.RoleName(self.key)), 1, 1, 1)
+				GameTooltip:AddLine("Updated " .. ns.Ago(peer.time), 0.6, 0.6, 0.6)
+				GameTooltip:Show()
+			end)
+			chip:SetScript("OnLeave", function() GameTooltip:Hide() end)
+			peerButtons[i] = chip
 		end
-		button.key = key
-		button:SetText(ns.Short(key))
-		button:SetWidth(math.max(70, button:GetFontString():GetStringWidth() + 24))
-		button:ClearAllPoints()
-		button:SetPoint("TOPLEFT", x, -30)
-		button:SetEnabled(key ~= selected)
-		button:Show()
-		x = x + button:GetWidth() + 4
+		chip.key = key
+		local snap = ns.db.peers[key].snap
+		local r, g, b = ClassRGB(snap.class)
+		chip:SetLabel(ns.Short(key))
+		chip.label:SetTextColor(r, g, b)
+		chip:SetActive(key == selected and #list > 1, r, g, b)
+		chip:SetAlpha((key == selected or #list == 1) and 1 or 0.6)
+		chip:ClearAllPoints()
+		chip:SetPoint("LEFT", anchor, "RIGHT", anchor == title and 10 or 2, 0)
+		chip:Show()
+		anchor = chip
 	end
 	for i = #list + 1, #peerButtons do peerButtons[i]:Hide() end
-	return #list
+	return #list, anchor
+end
+
+local function DrawTabs(upgrades, ready)
+	local anchor
+	for _, m in ipairs(TAB_ORDER) do
+		local tab = modeButtons[m]
+		local text = TAB_NAMES[m]
+		if m == "mine" and upgrades > 0 then text = text .. ("  |cff20ff20%d|r"):format(upgrades) end
+		if m == "quests" and ready > 0 then text = text .. ("  |cff20ff20%d|r"):format(ready) end
+		tab:SetLabel(text)
+		tab:SetActive(m == mode)
+		if m == mode then tab.label:SetTextColor(1, 1, 1) else tab.label:SetTextColor(0.65, 0.65, 0.65) end
+		tab:ClearAllPoints()
+		if anchor then tab:SetPoint("LEFT", anchor, "RIGHT", 2, 0) else tab:SetPoint("LEFT", 6, 0) end
+		anchor = tab
+	end
+end
+
+local function Plural(n, word)
+	return ("%d %s%s"):format(n, word, n == 1 and "" or "s")
 end
 
 local function Draw()
 	if not frame or not frame:IsShown() then return end
 	HideAll()
-	local count = DrawPeers()
+	content:SetWidth(math.max(100, scroll:GetWidth()))
+	local count, lastChip = DrawPeers()
+	local grouped = IsInGroup and IsInGroup()
+	local upgrades = selected and UpgradeCount(selected) or 0
+	local ready = selected and ReadyCount(selected) or 0
+
+	-- The bar you see when the window is shrunk: what's worth a look, in a few words
+	summary:ClearAllPoints()
+	summary:SetPoint("LEFT", lastChip, "RIGHT", 10, 0)
+	summary:SetPoint("RIGHT", collapseButton, "LEFT", -6, 0)
+	if not grouped then
+		summary:SetText("|cff999999not grouped|r")
+	elseif count == 0 then
+		summary:SetText("|cff999999no buddies in your group|r")
+	else
+		local parts = {}
+		if upgrades > 0 then table.insert(parts, "|cff20ff20" .. Plural(upgrades, "upgrade") .. "|r") end
+		if ready > 0 then table.insert(parts, "|cff20ff20" .. ready .. " to turn in|r") end
+		summary:SetText(#parts > 0 and table.concat(parts, "  ") or "|cff999999nothing new|r")
+	end
+	summary:SetShown(ns.db.collapsed and true or false)
+	if ns.db.collapsed then
+		emptyText:Hide()
+		return
+	end
+
 	if count == 0 then
-		info:SetText("")
+		local saved = ns.SavedCount()
+		if grouped then
+			emptyText:SetText("No one in your group has shared their bags yet.\n\n|cff999999They need BagBuddy installed too. "
+				.. "Their gear, bags and quests show up here a few seconds after you group.|r")
+		else
+			local text = "You're not in a group.\n\n|cff999999BagBuddy shows a buddy's gear, upgrades and quests "
+				.. "(here and in tooltips) only while you're grouped with them."
+			if saved > 0 then
+				text = text .. (" You have bags saved for %s, so they show up as soon as you group, even before "
+					.. "they log in again."):format(saved == 1 and "1 buddy" or (saved .. " buddies"))
+			end
+			emptyText:SetText(text .. "|r")
+		end
 		emptyText:Show()
-		for _, b in pairs(modeButtons) do b:Hide() end
-		search:Hide()
+		frame.tabs:Hide()
+		scroll:Hide()
+		footer:SetText("")
 		content:SetHeight(10)
 		return
 	end
 	emptyText:Hide()
-	search:Show()
-	for m, b in pairs(modeButtons) do
-		b:Show()
-		b:SetEnabled(m ~= mode)
-	end
+	frame.tabs:Show()
+	scroll:Show()
+	DrawTabs(upgrades, ready)
 	local peer = ns.db.peers[selected]
 	local snap = peer.snap
-	info:SetText(("%sLevel %d %s|r, %s  |cff999999updated %s|r  %s"):format(ns.ClassColor(snap.class), snap.level or 0,
-		ns.ClassName(snap.class), ns.RoleName(selected), ns.Ago(peer.time), ns.Money(snap.money)))
+	footer:SetText(("%sLevel %d %s|r  |cff999999%s, updated %s|r"):format(ns.ClassColor(snap.class), snap.level or 0,
+		ns.ClassName(snap.class), ns.RoleName(selected), ns.Ago(peer.time)))
 	if mode == "mine" then
 		DrawMine(selected)
 	elseif mode == "quests" then
@@ -756,86 +899,178 @@ local function Draw()
 end
 
 ---------------------------------------------------------------------------
--- The frame
+-- The frame: small, flat, movable, resizable, and it shrinks to a one-line bar
 ---------------------------------------------------------------------------
 
-local function Create()
-	local ok, f = pcall(CreateFrame, "Frame", "BagBuddyFrame", UIParent, "BasicFrameTemplateWithInset")
-	if not ok then
-		f = CreateFrame("Frame", "BagBuddyFrame", UIParent, "BackdropTemplate")
-		f:SetBackdrop({ bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background", edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-			tile = true, tileSize = 32, edgeSize = 32, insets = { left = 8, right = 8, top = 8, bottom = 8 } })
-		local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-		close:SetPoint("TOPRIGHT", -4, -4)
+local grip
+
+-- Keep the top-left corner where it is, so shrinking and growing don't move the window
+local function SavePlace()
+	local left, top = frame:GetLeft(), frame:GetTop()
+	if not (left and top) then return end
+	frame:ClearAllPoints()
+	frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+	ns.db.pos = { left, top }
+	if not ns.db.collapsed then ns.db.size = { frame:GetWidth(), frame:GetHeight() } end
+end
+
+local function SetBounds(minH)
+	if frame.SetResizeBounds then
+		frame:SetResizeBounds(MIN_W, minH, MAX_W, MAX_H)
+	elseif frame.SetMinResize then
+		frame:SetMinResize(MIN_W, minH)
+		if frame.SetMaxResize then frame:SetMaxResize(MAX_W, MAX_H) end
 	end
+end
+
+local function ApplyCollapsed()
+	local c = ns.db.collapsed and true or false
+	SetBounds(c and HEADER or MIN_H)
+	frame.tabs:SetShown(not c)
+	scroll:SetShown(not c)
+	footer:SetShown(not c)
+	grip:SetShown(not c)
+	if c then emptyText:Hide() end
+	collapseButton:SetLabel(c and "+" or "-")
+	frame:SetHeight(c and HEADER or (ns.db.size and ns.db.size[2] or HEIGHT))
+	ns.RefreshViewer(true)
+end
+
+local function Create()
+	local f = CreateFrame("Frame", "BagBuddyFrame", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
 	frame = f
-	f:SetSize(WIDTH, HEIGHT)
-	f:SetFrameStrata("HIGH")
+	if f.SetBackdrop then
+		f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
+		f:SetBackdropColor(0.06, 0.06, 0.07, 0.94)
+		f:SetBackdropBorderColor(0.28, 0.28, 0.32, 1)
+	else
+		local bg = f:CreateTexture(nil, "BACKGROUND")
+		bg:SetAllPoints()
+		bg:SetColorTexture(0.06, 0.06, 0.07, 0.94)
+	end
+	local size = ns.db.size
+	f:SetSize(size and size[1] or WIDTH, size and size[2] or HEIGHT)
+	-- Same layer as bags and the character window, and it comes to the front when clicked
+	f:SetFrameStrata("MEDIUM")
+	f:SetToplevel(true)
 	f:SetClampedToScreen(true)
 	f:SetMovable(true)
+	f:SetResizable(true)
 	f:EnableMouse(true)
 	f:RegisterForDrag("LeftButton")
 	f:SetScript("OnDragStart", f.StartMoving)
 	f:SetScript("OnDragStop", function(self)
 		self:StopMovingOrSizing()
-		local point, _, relPoint, x, y = self:GetPoint()
-		ns.db.point = { point, relPoint, x, y }
+		SavePlace()
 	end)
-	local p = ns.db.point
-	if p then f:SetPoint(p[1], UIParent, p[2], p[3], p[4]) else f:SetPoint("CENTER") end
+	local pos = ns.db.pos
+	if pos then f:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", pos[1], pos[2]) else f:SetPoint("CENTER") end
 	table.insert(UISpecialFrames, "BagBuddyFrame")
 
-	title = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-	title:SetPoint("TOP", 0, -5)
+	-- Header: bag icon and name, a chip per buddy, then shrink and close
+	local header = CreateFrame("Frame", nil, f)
+	f.header = header
+	header:SetPoint("TOPLEFT", 1, -1)
+	header:SetPoint("TOPRIGHT", -1, -1)
+	header:SetHeight(HEADER - 2)
+	header:EnableMouse(true)
+	header:RegisterForDrag("LeftButton")
+	header:SetScript("OnDragStart", function() f:StartMoving() end)
+	header:SetScript("OnDragStop", function()
+		f:StopMovingOrSizing()
+		SavePlace()
+	end)
+	local headerBg = header:CreateTexture(nil, "BACKGROUND")
+	headerBg:SetAllPoints()
+	headerBg:SetColorTexture(1, 1, 1, 0.04)
+
+	local icon = header:CreateTexture(nil, "ARTWORK")
+	icon:SetSize(16, 16)
+	icon:SetPoint("LEFT", 7, 0)
+	icon:SetTexture("Interface\\Icons\\INV_Misc_Bag_10")
+	icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+	title = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	title:SetPoint("LEFT", icon, "RIGHT", 5, 0)
 	title:SetText("BagBuddy")
+	title:SetTextColor(0.75, 0.68, 0.5)
 
-	info = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	info:SetPoint("TOPLEFT", 14, -58)
-	info:SetPoint("RIGHT", -14, 0)
-	info:SetJustifyH("LEFT")
+	local close = Flat(header, "GameFontHighlight")
+	close:SetLabel("x")
+	close:SetWidth(24)
+	close:SetPoint("RIGHT", -2, 0)
+	close:SetScript("OnClick", function() f:Hide() end)
+	close:SetScript("OnEnter", function(self) self.label:SetTextColor(1, 0.3, 0.3) end)
+	close:SetScript("OnLeave", function(self) self.label:SetTextColor(1, 1, 1) end)
 
+	collapseButton = Flat(header, "GameFontHighlight")
+	collapseButton:SetLabel("-")
+	collapseButton:SetWidth(24)
+	collapseButton:SetPoint("RIGHT", close, "LEFT", 0, 0)
+	collapseButton:SetScript("OnClick", function()
+		SavePlace()
+		ns.db.collapsed = not ns.db.collapsed or nil
+		ApplyCollapsed()
+	end)
+	collapseButton:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetText(ns.db.collapsed and "Show the whole window" or "Shrink to a bar")
+		if not ns.db.collapsed then
+			GameTooltip:AddLine("The bar still tells you about new upgrades and turn-ins.", 0.6, 0.6, 0.6, true)
+		end
+		GameTooltip:Show()
+	end)
+	collapseButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+	summary = header:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	summary:SetJustifyH("LEFT")
+	summary:SetWordWrap(false)
+
+	-- Tabs and search
+	local tabs = CreateFrame("Frame", nil, f)
+	f.tabs = tabs
+	tabs:SetPoint("TOPLEFT", 1, -HEADER)
+	tabs:SetPoint("TOPRIGHT", -1, -HEADER)
+	tabs:SetHeight(TABS)
+	local rule = tabs:CreateTexture(nil, "BORDER")
+	rule:SetHeight(1)
+	rule:SetPoint("BOTTOMLEFT")
+	rule:SetPoint("BOTTOMRIGHT")
+	rule:SetColorTexture(1, 1, 1, 0.08)
 	modeButtons = {}
-	local theirs = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-	theirs:SetSize(118, 22)
-	theirs:SetPoint("TOPLEFT", 12, -76)
-	theirs:SetText("Their gear & bags")
-	theirs:SetScript("OnClick", function() mode = "theirs"; ns.RefreshViewer(true) end)
-	modeButtons.theirs = theirs
-	local mine = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-	mine:SetSize(140, 22)
-	mine:SetPoint("LEFT", theirs, "RIGHT", 4, 0)
-	mine:SetText("Upgrades in my bags")
-	mine:SetScript("OnClick", function() mode = "mine"; ns.RefreshViewer(true) end)
-	modeButtons.mine = mine
-	local quests = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-	quests:SetSize(70, 22)
-	quests:SetPoint("LEFT", mine, "RIGHT", 4, 0)
-	quests:SetText("Quests")
-	quests:SetScript("OnClick", function() mode = "quests"; ns.RefreshViewer(true) end)
-	modeButtons.quests = quests
-	local profs = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-	profs:SetSize(90, 22)
-	profs:SetPoint("LEFT", quests, "RIGHT", 4, 0)
-	profs:SetText("Professions")
-	profs:SetScript("OnClick", function() mode = "professions"; ns.RefreshViewer(true) end)
-	modeButtons.professions = profs
+	for _, m in ipairs(TAB_ORDER) do
+		local tab = Flat(tabs, "GameFontNormalSmall")
+		tab:SetScript("OnClick", function()
+			mode = m
+			ns.db.tab = m
+			scroll:SetVerticalScroll(0)
+			ns.RefreshViewer(true)
+		end)
+		modeButtons[m] = tab
+	end
 
-	search = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-	search:SetSize(90, 20)
-	search:SetPoint("TOPRIGHT", -18, -77)
+	search = CreateFrame("EditBox", nil, tabs, "InputBoxTemplate")
+	search:SetSize(100, 18)
+	search:SetPoint("RIGHT", -8, 0)
 	search:SetAutoFocus(false)
 	search:SetScript("OnTextChanged", function() ns.RefreshViewer(true) end)
-	search:SetScript("OnEscapePressed", search.ClearFocus)
+	search:SetScript("OnEscapePressed", function(self)
+		self:SetText("")
+		self:ClearFocus()
+	end)
+	search:SetScript("OnEnterPressed", search.ClearFocus)
 	local hint = search:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	hint:SetPoint("LEFT", 2, 0)
 	hint:SetText("Search")
 	search:HookScript("OnEditFocusGained", function() hint:Hide() end)
 	search:HookScript("OnEditFocusLost", function(self) hint:SetShown(self:GetText() == "") end)
 
+	-- The page
 	local okScroll, s = pcall(CreateFrame, "ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
+	local barRoom = 26
 	if not okScroll then
 		-- No scroll bar template: scroll with the mouse wheel
 		s = CreateFrame("ScrollFrame", nil, f)
+		barRoom = 8
 		s:EnableMouseWheel(true)
 		s:SetScript("OnMouseWheel", function(self, delta)
 			local max = math.max(0, content:GetHeight() - self:GetHeight())
@@ -843,22 +1078,48 @@ local function Create()
 		end)
 	end
 	scroll = s
-	scroll:SetPoint("TOPLEFT", 10, -104)
-	scroll:SetPoint("BOTTOMRIGHT", -30, 10)
+	scroll:SetPoint("TOPLEFT", 8, -(HEADER + TABS + 6))
+	scroll:SetPoint("BOTTOMRIGHT", -barRoom, FOOTER + 2)
 	content = CreateFrame("Frame", nil, scroll)
-	content:SetSize(WIDTH - 44, 10)
+	content:SetSize(WIDTH - 8 - barRoom, 10)
 	scroll:SetScrollChild(content)
 
+	-- Footer: who they are and how fresh, and the resize corner
+	footer = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	footer:SetPoint("BOTTOMLEFT", 9, 5)
+	footer:SetPoint("RIGHT", -24, 0)
+	footer:SetJustifyH("LEFT")
+	footer:SetWordWrap(false)
+
+	grip = CreateFrame("Button", nil, f)
+	grip:SetSize(16, 16)
+	grip:SetPoint("BOTTOMRIGHT", -2, 2)
+	grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+	grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+	grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+	grip:SetScript("OnMouseDown", function()
+		SavePlace()
+		f:StartSizing("BOTTOMRIGHT")
+	end)
+	grip:SetScript("OnMouseUp", function()
+		f:StopMovingOrSizing()
+		SavePlace()
+		ns.RefreshViewer(true)
+	end)
+	f:SetScript("OnSizeChanged", function()
+		if content and scroll then content:SetWidth(math.max(100, scroll:GetWidth())) end
+		ns.RefreshViewer()
+	end)
+
 	emptyText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-	emptyText:SetPoint("TOPLEFT", 20, -70)
-	emptyText:SetPoint("RIGHT", -20, 0)
+	emptyText:SetPoint("TOPLEFT", 18, -(HEADER + 18))
+	emptyText:SetPoint("RIGHT", -18, 0)
 	emptyText:SetJustifyH("LEFT")
 	emptyText:SetSpacing(4)
-	emptyText:SetText("No one's bags yet.\n\nBagBuddy shares bags with anyone in your group who also has it installed. "
-		.. "Join a group with them and their bags show up here within a few seconds.\n\n"
-		.. "To sync when you're not grouped, add each other to your friends lists and type\n|cffffd100/bud add Name|r")
 
+	mode = TAB_NAMES[ns.db.tab or ""] and ns.db.tab or "theirs"
 	f:SetScript("OnShow", Draw)
+	ApplyCollapsed()
 end
 
 local redraw = false
@@ -881,4 +1142,11 @@ function ns.ToggleViewer()
 		return
 	end
 	frame:SetShown(not frame:IsShown())
+end
+
+-- Key Bindings > AddOns > BagBuddy
+BINDING_HEADER_BAGBUDDY = "BagBuddy"
+BINDING_NAME_BAGBUDDY_TOGGLE = "Show or hide BagBuddy"
+function BagBuddy_Toggle()
+	if ns.db then ns.ToggleViewer() end
 end
