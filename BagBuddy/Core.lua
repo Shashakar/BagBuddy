@@ -8,6 +8,9 @@ local DEFAULTS = {
 	tooltips = true,   -- "upgrade for ..." lines in item tooltips
 	debug = false,
 	peers = {},        -- [Name-Realm] = { snap = {...}, hash = "...", time = epoch, partner = bool, role = "tank"/nil }
+	skinning = true,   -- the "whose turn to skin" banner, and taking turns at all
+	skinnable = {},    -- [npcID] = true: creatures seen to be skinnable
+	skinPoint = nil,   -- banner position
 	point = nil,       -- viewer position
 	ignoredQuests = {}, -- [questID] = true: hidden from the Quests tab and NPC tooltips
 }
@@ -340,6 +343,7 @@ local function Help()
 	print("  /bud list  - who you have bags saved for (they only show in tooltips and the window while you're grouped)")
 	print("  /bud role <name> <auto|strength|agility|ranged|caster|healer|tank|bear>  - how to judge upgrades for them")
 	print("  /bud tips  - upgrade lines in item tooltips on or off")
+	print("  /bud skin  - skinning turns and their banner on or off (/bud skin move to drag the banner)")
 	print("  /bud debug  - extra chat output")
 end
 
@@ -407,6 +411,8 @@ SlashCmdList.BAGBUDDY = function(msg)
 	elseif cmd == "tips" then
 		ns.db.tooltips = not ns.db.tooltips
 		ns.Print("tooltip lines " .. OnOff(ns.db.tooltips))
+	elseif cmd == "skin" then
+		if ns.SkinCommand(arg:lower()) then ns.Print("skinning turns " .. OnOff(ns.db.skinning)) end
 	elseif cmd == "debug" then
 		ns.db.debug = not ns.db.debug
 		ns.Print("debug " .. OnOff(ns.db.debug))
