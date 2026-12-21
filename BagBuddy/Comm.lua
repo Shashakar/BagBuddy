@@ -6,6 +6,7 @@
 --   D:<hash>:<i>:<n>:<..>  part i of n of a snapshot, by whisper to whoever asked
 --   H:<hash>:<session>:<recipe hash>  (session marks our own messages; recipes travel apart)
 --   Q / F:<hash>:<i>:<n>:<..>  the same as R and D, for recipes
+--   K / T / U              skinning turns, to the group: see Skinning.lua
 local _, ns = ...
 
 local PREFIX = "BagBuddy"
@@ -66,6 +67,20 @@ local function GroupChannel()
 	if IsInRaid() then return "RAID" end
 	if IsInGroup() then return "PARTY" end
 	return nil
+end
+
+-- A short message to the group that shouldn't wait behind bags being sent: it goes ahead of
+-- everything but earlier ones like it
+function ns.SendGroup(msg)
+	local channel = GroupChannel()
+	if not channel then return end
+	local at = 1
+	while queue[at] and queue[at].urgent do at = at + 1 end
+	table.insert(queue, at, { msg = msg, channel = channel, urgent = true })
+	if not sending then
+		sending = true
+		C_Timer.After(0, Pump)
+	end
 end
 
 local function InGroup(key)
@@ -305,6 +320,8 @@ ns.On("CHAT_MSG_ADDON", function(prefix, msg, channel, sender)
 			return
 		end
 		if hash then OnHello(sender, hash, rhash) end
+	elseif kind == "K" or kind == "T" or kind == "U" then
+		ns.OnSkinMessage(sender, msg)
 	elseif kind == "R" then
 		SendSnapshot(sender)
 	elseif kind == "Q" then
