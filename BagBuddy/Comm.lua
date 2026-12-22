@@ -6,7 +6,7 @@
 --   D:<hash>:<i>:<n>:<..>  part i of n of a snapshot, by whisper to whoever asked
 --   H:<hash>:<session>:<recipe hash>  (session marks our own messages; recipes travel apart)
 --   Q / F:<hash>:<i>:<n>:<..>  the same as R and D, for recipes
---   K / T / U              skinning turns, to the group: see Skinning.lua
+-- Skinning turns travel on their own prefix, BagBuddySkin: see Skinning.lua
 local _, ns = ...
 
 local PREFIX = "BagBuddy"
@@ -69,17 +69,40 @@ local function GroupChannel()
 	return nil
 end
 
--- A short message to the group that shouldn't wait behind bags being sent: it goes ahead of
--- everything but earlier ones like it
-function ns.SendGroup(msg)
+-- Skinning turns have their own prefix and queue: the game limits how fast each prefix may send, and
+-- a turn stuck behind someone's bags would come too late
+local SKIN_PREFIX = "BagBuddySkin"
+local skinQueue = {}
+local skinSending = false
+
+local function PumpSkin()
+	local item = skinQueue[1]
 	local channel = GroupChannel()
-	if not channel then return end
-	local at = 1
-	while queue[at] and queue[at].urgent do at = at + 1 end
-	table.insert(queue, at, { msg = msg, channel = channel, urgent = true })
-	if not sending then
-		sending = true
-		C_Timer.After(0, Pump)
+	if not item or not channel then
+		wipe(skinQueue)
+		skinSending = false
+		return
+	end
+	local ok, result = pcall(C_ChatInfo.SendAddonMessage, SKIN_PREFIX, item.msg, channel)
+	item.tries = (item.tries or 0) + 1
+	local delay = 0.1
+	if ok and type(result) == "number" and result ~= 0 and not PERMANENT[result] and item.tries < 15 then
+		delay = 1   -- throttled or locked for now
+	else
+		if not ok or (type(result) == "number" and result ~= 0) then ns.Debug("skinning message not sent: " .. tostring(result)) end
+		table.remove(skinQueue, 1)
+	end
+	C_Timer.After(delay, PumpSkin)
+end
+
+function ns.SendSkin(msg)
+	for _, item in ipairs(skinQueue) do
+		if item.msg == msg then return end
+	end
+	table.insert(skinQueue, { msg = msg })
+	if not skinSending then
+		skinSending = true
+		PumpSkin()
 	end
 end
 
@@ -299,9 +322,10 @@ local function OnData(sender, hash, i, n, chunk, kind)
 end
 
 ns.On("CHAT_MSG_ADDON", function(prefix, msg, channel, sender)
-	if prefix ~= PREFIX or not ns.Usable(msg) or not ns.Usable(sender) then return end
+	if (prefix ~= PREFIX and prefix ~= SKIN_PREFIX) or not ns.Usable(msg) or not ns.Usable(sender) then return end
 	sender = ns.FullName(sender)
 	if not sender or ns.SamePlayer(sender, ns.Me()) or ns.IsMe(sender) then return end
+	if prefix == SKIN_PREFIX then return ns.OnSkinMessage(sender, msg) end
 	local kind = msg:sub(1, 1)
 	if channel == "PARTY" or channel == "RAID" or channel == "INSTANCE_CHAT" then
 		if not ns.groupSeen[sender] then
@@ -320,8 +344,6 @@ ns.On("CHAT_MSG_ADDON", function(prefix, msg, channel, sender)
 			return
 		end
 		if hash then OnHello(sender, hash, rhash) end
-	elseif kind == "K" or kind == "T" or kind == "U" then
-		ns.OnSkinMessage(sender, msg)
 	elseif kind == "R" then
 		SendSnapshot(sender)
 	elseif kind == "Q" then
@@ -338,7 +360,10 @@ end)
 ---------------------------------------------------------------------------
 
 ns.OnLogin(function()
-	if C_ChatInfo.RegisterAddonMessagePrefix then C_ChatInfo.RegisterAddonMessagePrefix(PREFIX) end
+	if C_ChatInfo.RegisterAddonMessagePrefix then
+		C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
+		C_ChatInfo.RegisterAddonMessagePrefix(SKIN_PREFIX)
+	end
 	C_Timer.After(6, function() Announce() end)
 	-- Partners who come online later
 	C_Timer.NewTicker(60, function()
