@@ -4,12 +4,16 @@
 --   Free For All          anyone
 --   every other loot rule turns: whoever has gone longest without one, among the skinners nearby
 --
--- Group messages (players are told apart by GUID, since Forever's names can change spelling):
---   K:<ask>:<player>:<skill>:<class>:<last>:<seq>   "I skin" (skill 0: no longer); ask 1 wants answers
---   T:<corpse>:<skinner>:<proposer>:<seq>           "this corpse is <skinner>'s"
---   U:<corpse>:<skinner>:<seq>                      "I skinned it"
--- Whoever sees a corpse first gives it out. When two do so at once, everyone keeps the same one:
--- the lower seq, then the lower proposer GUID.
+-- One BagBuddy decides for everyone (the "keeper": the skinner online with the lowest GUID), so
+-- two banners can't disagree. The others ask it, ask again until they hear back, and say they're
+-- checking until then; they never work out a turn themselves.
+--
+-- Messages to the group, on a prefix of their own so bag data can't hold them up. Players are told
+-- apart by GUID, since Forever's names can change spelling:
+--   K:<ask>:<player>:<skill>:<class>:<last>:<seq>  "I skin" (skill 0: no longer); ask 1 wants answers
+--   Q:<keeper>:<corpse>:<level>:<player>,<player>  "whose is this?", with the skinners near it
+--   T:<keeper>:<corpse>:<skinner>:<seq>:<age>      the keeper's answer; age in seconds
+--   U:<corpse>:<skinner>:<seq>                     "I skinned it"
 local _, ns = ...
 
 local SKINNING_LINE = 393
@@ -17,12 +21,15 @@ local SKINNING_SPELL = 8613
 local OPEN_AFTER = 60      -- seconds a corpse waits for its skinner before anyone may take it
 local FORGET_AFTER = 600   -- seconds to remember a corpse
 local LINGER = 1.5         -- seconds the banner stays after you look away
+local ASK_GAP = 1.5        -- seconds between questions about a corpse until the keeper answers
+local RECHECK = 5          -- seconds before asking again about a corpse we're still looking at
+local HEARTBEAT = 30       -- seconds between "I skin" messages, in case one was missed
 
 local me                   -- our GUID
 local members = {}         -- [player GUID] = { name, class, skill }: the other skinners
 local last = {}            -- [player GUID] = seq of their latest turn
 local seq = 0
-local corpses = {}         -- [corpse GUID] = { skinner, proposer, seq, time, seen, line, done }
+local corpses = {}         -- [corpse GUID] = { skinner, seq, time, seen, line, done, asked, heard, since }
 
 ---------------------------------------------------------------------------
 -- Reading the game
@@ -128,75 +135,105 @@ local function Known(player)
 	return player == me or members[player] ~= nil
 end
 
--- Who gets this corpse: of the skinners here with enough skill, the one whose last turn is
--- furthest back. nil when we're the only skinner around.
-local function NextSkinner(level)
+-- The skinner whose BagBuddy decides: the lowest GUID among those online
+local function Keeper()
 	local units = GroupUnits()
-	local here = { { id = me, skill = MySkill() } }
-	for id, member in pairs(members) do
+	local keeper = me
+	for id in pairs(members) do
+		local unit = units[id]
+		if id < keeper and not (unit and Ask(UnitIsConnected, unit) == false) then keeper = id end
+	end
+	return keeper
+end
+
+-- The skinners near us, ourselves included
+local function Nearby()
+	local units = GroupUnits()
+	local here = { me }
+	for id in pairs(members) do
 		local unit = units[id]
 		if not unit or (Ask(UnitIsConnected, unit) ~= false and Ask(UnitIsVisible, unit) ~= false) then
-			table.insert(here, { id = id, skill = member.skill })
+			table.insert(here, id)
 		end
 	end
-	if #here < 2 then return nil end
-	local able, needed = {}, SkillNeeded(level)
-	for _, who in ipairs(here) do
-		if who.skill >= needed then table.insert(able, who) end
+	return here
+end
+
+-- Of these players, who gets a corpse: with enough skill, the one whose last turn is furthest back
+local function NextSkinner(level, here)
+	local all, able, needed = {}, {}, SkillNeeded(level)
+	for _, id in ipairs(here) do
+		if Known(id) then
+			table.insert(all, id)
+			if (id == me and MySkill() or members[id].skill) >= needed then table.insert(able, id) end
+		end
 	end
-	if #able == 0 then able = here end
+	if #able == 0 then able = all end
 	table.sort(able, function(a, b)
-		local la, lb = last[a.id] or 0, last[b.id] or 0
+		local la, lb = last[a] or 0, last[b] or 0
 		if la ~= lb then return la < lb end
-		return a.id < b.id
+		return a < b
 	end)
-	return able[1].id
+	return able[1]
 end
 
 local function SendTurn(guid, c)
-	ns.SendGroup(("T:%s:%s:%s:%d"):format(guid, c.skinner, c.proposer, c.seq))
+	ns.SendSkin(("T:%s:%s:%s:%d:%d"):format(me, guid, c.skinner, c.seq, GetTime() - c.time))
 end
 
--- Gives a corpse out, unless someone already did (and is still with us)
-local function Assign(guid, level)
+local function SendSkinned(guid, c)
+	ns.SendSkin(("U:%s:%s:%d"):format(guid, c.done, c.doneSeq))
+end
+
+-- Keeper only: gives a corpse out, unless it already is (to someone still with us)
+local function Decide(guid, level, here)
 	local c = Corpse(guid)
 	if c.done or (c.skinner and Known(c.skinner)) then return c end
-	c.skinner = NextSkinner(level)
+	c.skinner = NextSkinner(level, here)
 	if c.skinner then
-		c.proposer, c.seq, c.time = me, seq + 1, GetTime()
+		c.seq, c.time = seq + 1, GetTime()
 		Bump(c.skinner, c.seq)
 		SendTurn(guid, c)
 	end
 	return c
 end
 
-local function OnTurn(guid, skinner, proposer, n)
-	Bump(skinner, n)
+-- The state of a corpse we're looking at. As keeper we decide; otherwise we ask the keeper, now
+-- and every so often while we look, so a lost message or a keeper's /reload puts itself right.
+local function Assign(guid, level)
 	local c = Corpse(guid)
-	if c.skinner and Known(c.skinner) then
-		if c.seq < n or (c.seq == n and c.proposer < proposer) then
-			SendTurn(guid, c)   -- they missed ours (a /reload, or both at once): ours stands
-			return
-		elseif c.seq == n and c.proposer == proposer then
-			return
-		end
+	if c.done then return c end
+	local here = Nearby()
+	local keeper = Keeper()
+	if keeper == me then
+		if #here > 1 then Decide(guid, level, here) end
+		return c
 	end
-	-- Swapping one live turn for another keeps its clock; a turn whose skinner left starts over
-	c.time = c.skinner and Known(c.skinner) and c.time or GetTime()
-	c.skinner, c.proposer, c.seq = skinner, proposer, n
+	if c.skinner and not Known(c.skinner) then c.skinner, c.since = nil, nil end
+	if #here < 2 and not c.skinner then return c end
+	local now = GetTime()
+	c.since = c.since or now
+	local answered = c.skinner and c.heard and now - c.heard < RECHECK
+	if not answered and now - (c.asked or -ASK_GAP) >= ASK_GAP then
+		c.asked = now
+		while #here > 6 do table.remove(here) end   -- a message holds 255 characters
+		ns.SendSkin(("Q:%s:%s:%d:%s"):format(keeper, guid, level or 0, table.concat(here, ",")))
+	end
+	return c
 end
 
 local function MarkSkinned(guid)
 	local c = Corpse(guid)
 	if c.done then return end
-	c.done = true
+	c.done = me
 	local npc = NpcID(guid)
 	if npc then ns.db.skinnable[npc] = true end
-	if next(members) == nil then return end
 	-- Taking your own turn was already counted when the corpse was given to you
-	local n = c.skinner == me and c.seq or seq + 1
-	Bump(me, n)
-	ns.SendGroup(("U:%s:%s:%d"):format(guid, me, n))
+	c.doneSeq = c.skinner == me and c.seq or seq + 1
+	Bump(me, c.doneSeq)
+	if next(members) == nil then return end
+	SendSkinned(guid, c)
+	C_Timer.After(3, function() SendSkinned(guid, c) end)   -- once more, in case it was missed
 end
 
 ---------------------------------------------------------------------------
@@ -210,12 +247,12 @@ local function Announce(ask, force)
 	if not me or not ns.db then return end
 	if not IsInGroup() then told = nil; return end
 	local skill = ns.db.skinning and MySkill() or 0
-	if skill == 0 and not told then return end
+	if skill == 0 and not told and not force then return end
 	local _, class = UnitClass("player")
 	local key = skill .. ":" .. (class or "")
 	if key == told and not force then return end
 	told = skill > 0 and key or nil
-	ns.SendGroup(("K:%d:%s:%s:%d:%d"):format(ask and 1 or 0, me, key, last[me] or 0, seq))
+	ns.SendSkin(("K:%d:%s:%s:%d:%d"):format(ask and 1 or 0, me, key, last[me] or 0, seq))
 end
 
 -- Called by Comm.lua for our kinds of message
@@ -231,16 +268,40 @@ function ns.OnSkinMessage(sender, msg)
 		Bump(id, tonumber(theirLast))
 		seq = math.max(seq, tonumber(theirSeq))
 		if ask == "1" then Announce(false, true) end
+	elseif kind == "Q" then
+		local keeper, guid, level, here = rest:match("^([^:]+):([^:]+):(%-?%d+):([^:]+)$")
+		if keeper ~= me then return end
+		if Keeper() ~= me then
+			-- We disagree about who is here: compare notes, and they'll ask again
+			return Announce(true, true)
+		end
+		local ids = {}
+		for id in here:gmatch("[^,]+") do table.insert(ids, id) end
+		local before = corpses[guid]
+		local had = before and before.skinner
+		local c = Decide(guid, tonumber(level), ids)
+		if c.done then
+			SendSkinned(guid, c)
+		elseif c.skinner and c.skinner == had then
+			SendTurn(guid, c)   -- a new turn was already sent
+		end
 	elseif kind == "T" then
-		local guid, skinner, proposer, n = rest:match("^([^:]+):([^:]+):([^:]+):(%d+)$")
-		if guid then OnTurn(guid, skinner, proposer, tonumber(n)) end
+		local keeper, guid, skinner, n, age = rest:match("^([^:]+):([^:]+):([^:]+):(%d+):(%d+)$")
+		if not keeper or keeper == me or keeper ~= Keeper() then return end
+		n = tonumber(n)
+		Bump(skinner, n)
+		if not Known(skinner) then return Announce(true, true) end
+		local c = corpses[guid] or Corpse(guid)
+		c.skinner, c.seq, c.heard = skinner, n, GetTime()
+		c.time = c.heard - tonumber(age)
 	elseif kind == "U" then
 		local guid, skinner, n = rest:match("^([^:]+):([^:]+):(%d+)$")
 		if guid and skinner ~= me then
-			Corpse(guid).done = true
+			local c = Corpse(guid)
+			c.done, c.doneSeq = skinner, tonumber(n)
 			local npc = NpcID(guid)
 			if npc then ns.db.skinnable[npc] = true end
-			Bump(skinner, tonumber(n))
+			Bump(skinner, c.doneSeq)
 		end
 	end
 end
@@ -362,7 +423,7 @@ local function Build()
 	Place()
 end
 
-local GREEN, RED, BLUE = { 0.13, 1, 0.13 }, { 1, 0.3, 0.2 }, { 0.4, 0.73, 1 }
+local GREEN, RED, BLUE, GRAY = { 0.13, 1, 0.13 }, { 1, 0.3, 0.2 }, { 0.4, 0.73, 1 }, { 0.7, 0.7, 0.7 }
 
 local function Show(color, title, text)
 	if not banner then Build() end
@@ -399,7 +460,16 @@ local function ShowFor(unit)
 	end
 	local c = Assign(guid, Ask(UnitLevel, unit))
 	c.line = line or c.line
-	if not c.skinner then return false end
+	if c.done then return false end
+	if not c.skinner then
+		if not c.since then return false end
+		-- Waiting for the keeper; most answers come before this shows
+		if GetTime() - c.since > 0.4 then
+			local keeper = members[Keeper()]
+			Show(GRAY, "Checking whose turn...", name .. hint .. (keeper and " |cff999999- asking " .. keeper.name .. "|r" or ""))
+		end
+		return true
+	end
 	if GetTime() - c.time > OPEN_AFTER then
 		Show(BLUE, "Anyone can skin this", name .. hint .. " |cff999999- its turn ran out|r")
 	elseif c.skinner == me then
@@ -437,6 +507,9 @@ ns.OnLogin(function()
 	C_Timer.After(4, function() Announce(true, true) end)
 	C_Timer.NewTicker(0.25, Tick)
 	C_Timer.NewTicker(60, Prune)
+	C_Timer.NewTicker(HEARTBEAT, function()
+		if told then Announce(false, true) end
+	end)
 end)
 
 -- /bud skin, /bud skin move
