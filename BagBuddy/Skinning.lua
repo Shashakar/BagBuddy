@@ -4,32 +4,53 @@
 --   Free For All          anyone
 --   every other loot rule turns: whoever has gone longest without one, among the skinners nearby
 --
--- One BagBuddy decides for everyone (the "keeper": the skinner online with the lowest GUID), so
--- two banners can't disagree. The others ask it, ask again until they hear back, and say they're
--- checking until then; they never work out a turn themselves.
+-- Turns belong to players, not to corpses. Forever scrambles creature GUIDs differently for every
+-- player (1.60.1, against layer detection), so two BagBuddies can't tell whether they mean the same
+-- corpse. Instead there is one queue: whoever is first skins next, whichever corpse that is, and
+-- goes to the back when they've skinned. Creature GUIDs must never be sent or compared.
+--
+-- One BagBuddy keeps the queue for everyone (the "keeper": the skinner online with the lowest
+-- player GUID). To keep two banners from contradicting each other:
+--   - the others only show a queue they heard within FRESH seconds, and say they're checking otherwise
+--   - after a change, the keeper shows nothing new until the others confirm it, or until what they
+--     knew before is too old for them to show
 --
 -- Messages to the group, on a prefix of their own so bag data can't hold them up. Players are told
--- apart by GUID, since Forever's names can change spelling:
+-- apart by GUID (those are the same for everyone), since Forever's names can change spelling:
 --   K:<ask>:<player>:<skill>:<class>:<last>:<seq>  "I skin" (skill 0: no longer); ask 1 wants answers
---   Q:<keeper>:<corpse>:<level>:<player>,<player>  "whose is this?", with the skinners near it
---   T:<keeper>:<corpse>:<skinner>:<seq>:<age>      the keeper's answer; age in seconds
---   U:<corpse>:<skinner>:<seq>                     "I skinned it"
+--   Q:<keeper>:<level>:<looted>                    "whose turn?", looking at a corpse of this level
+--   S:<keeper>:<version>:<token>:<player>=<skill>=<last>,...   the queue; token is the last U in it
+--   A:<keeper>:<player>:<version>                  "got it"
+--   U:<player>:<token>                             "I skinned one"; repeated until an S has the token
 local _, ns = ...
 
 local SKINNING_LINE = 393
 local SKINNING_SPELL = 8613
-local OPEN_AFTER = 60      -- seconds a corpse waits for its skinner before anyone may take it
+local PASS_AFTER = 60      -- seconds a looted corpse waits for its skinner before the turn passes on
+local LOOK_GAP = 15        -- seconds without anyone looking at one that start that wait over
 local FORGET_AFTER = 600   -- seconds to remember a corpse
 local LINGER = 1.5         -- seconds the banner stays after you look away
-local ASK_GAP = 1.5        -- seconds between questions about a corpse until the keeper answers
-local RECHECK = 5          -- seconds before asking again about a corpse we're still looking at
+local FRESH = 10           -- seconds the others may show a queue after hearing it
+local RECHECK = 4          -- seconds before asking again while looking at a corpse
+local RETRY = 1.5          -- seconds between tries of a message that wants an answer
 local HEARTBEAT = 30       -- seconds between "I skin" messages, in case one was missed
+local MAX_SKINNERS = 6     -- in one S message, which holds 255 characters
 
 local me                   -- our GUID
 local members = {}         -- [player GUID] = { name, class, skill }: the other skinners
 local last = {}            -- [player GUID] = seq of their latest turn
 local seq = 0
-local corpses = {}         -- [corpse GUID] = { skinner, seq, time, seen, line, done, asked, heard, since }
+local corpses = {}         -- [corpse GUID] = { seen, line, done }: ours alone, never shared
+
+-- The queue as last sent (keeper) or heard (everyone else): list = { { id, skill, last }, ... }
+local queue = { list = {} }  -- also: from, version, text, heard
+local waiting = nil        -- keeper: { [player GUID] = true } still to confirm, and `until_`, `sent`
+local handled = {}         -- keeper: [player GUID] = token of their latest U
+local lastToken = "-"
+local look = {}            -- keeper: { start, latest }: how long a looted corpse has been waiting
+local asked = 0            -- when we last sent a Q
+local skinned = nil        -- { token, sent, start }: our U the keeper hasn't confirmed
+local skinCount = 0
 
 ---------------------------------------------------------------------------
 -- Reading the game
@@ -131,11 +152,7 @@ local function Corpse(guid)
 	return c
 end
 
-local function Known(player)
-	return player == me or members[player] ~= nil
-end
-
--- The skinner whose BagBuddy decides: the lowest GUID among those online
+-- The skinner whose BagBuddy keeps the queue: the lowest GUID among those online
 local function Keeper()
 	local units = GroupUnits()
 	local keeper = me
@@ -146,94 +163,133 @@ local function Keeper()
 	return keeper
 end
 
--- The skinners near us, ourselves included
-local function Nearby()
-	local units = GroupUnits()
-	local here = { me }
-	for id in pairs(members) do
-		local unit = units[id]
-		if not unit or (Ask(UnitIsConnected, unit) ~= false and Ask(UnitIsVisible, unit) ~= false) then
-			table.insert(here, id)
-		end
-	end
-	return here
+-- Whether a player is close enough to skin what we're looking at
+local function Near(id, units)
+	if id == me then return true end
+	local unit = units[id]
+	return not unit or (Ask(UnitIsConnected, unit) ~= false and Ask(UnitIsVisible, unit) ~= false)
 end
 
--- Of these players, who gets a corpse: with enough skill, the one whose last turn is furthest back
-local function NextSkinner(level, here)
-	local all, able, needed = {}, {}, SkillNeeded(level)
-	for _, id in ipairs(here) do
-		if Known(id) then
-			table.insert(all, id)
-			if (id == me and MySkill() or members[id].skill) >= needed then table.insert(able, id) end
+-- Whose turn the queue says it is for a corpse of this level, among the skinners near us with
+-- enough skill for it. nil when we're the only skinner around.
+local function First(level)
+	local units, here, able = GroupUnits(), {}, {}
+	local needed = SkillNeeded(level)
+	for _, who in ipairs(queue.list) do
+		if Near(who.id, units) then
+			table.insert(here, who)
+			if who.skill >= needed then table.insert(able, who) end
 		end
 	end
-	if #able == 0 then able = all end
-	table.sort(able, function(a, b)
-		local la, lb = last[a] or 0, last[b] or 0
-		if la ~= lb then return la < lb end
-		return a < b
+	if #here < 2 then return nil end
+	return (able[1] or here[1]).id
+end
+
+local function SortQueue(list)
+	table.sort(list, function(a, b)
+		if a.last ~= b.last then return a.last < b.last end
+		return a.id < b.id
 	end)
-	return able[1]
 end
 
-local function SendTurn(guid, c)
-	ns.SendSkin(("T:%s:%s:%s:%d:%d"):format(me, guid, c.skinner, c.seq, GetTime() - c.time))
+local function SendQueue()
+	ns.SendSkin(("S:%s:%d:%s:%s"):format(me, queue.version, lastToken, queue.text))
 end
 
-local function SendSkinned(guid, c)
-	ns.SendSkin(("U:%s:%s:%d"):format(guid, c.done, c.doneSeq))
-end
-
--- Keeper only: gives a corpse out, unless it already is (to someone still with us)
-local function Decide(guid, level, here)
-	local c = Corpse(guid)
-	if c.done or (c.skinner and Known(c.skinner)) then return c end
-	c.skinner = NextSkinner(level, here)
-	if c.skinner then
-		c.seq, c.time = seq + 1, GetTime()
-		Bump(c.skinner, c.seq)
-		SendTurn(guid, c)
+-- Keeper: works the queue out again and, when it changed, sends it and waits for the others
+local function Publish()
+	local list = { { id = me, skill = MySkill(), last = last[me] or 0 } }
+	for id, member in pairs(members) do
+		table.insert(list, { id = id, skill = member.skill, last = last[id] or 0 })
 	end
-	return c
+	SortQueue(list)
+	while #list > MAX_SKINNERS do table.remove(list) end
+	local parts = {}
+	for _, who in ipairs(list) do table.insert(parts, ("%s=%d=%d"):format(who.id, who.skill, who.last)) end
+	local text = table.concat(parts, ",")
+	if queue.from == me and queue.text == text then return end
+	local now = GetTime()
+	queue = { from = me, version = (queue.version or 0) + 1, text = text, list = list }
+	waiting = { players = {}, sent = now, until_ = now + FRESH + 2 }
+	for id in pairs(members) do waiting.players[id] = true end
+	look = {}
+	SendQueue()
 end
 
--- The state of a corpse we're looking at. As keeper we decide; otherwise we ask the keeper, now
--- and every so often while we look, so a lost message or a keeper's /reload puts itself right.
-local function Assign(guid, level)
-	local c = Corpse(guid)
-	if c.done then return c end
-	local here = Nearby()
+-- Keeper: sends a player to the back of the queue
+local function Moved(player)
+	Bump(player, seq + 1)
+	Publish()
+end
+
+-- Keeper: someone is looking at a corpse. A looted one that keeps waiting passes the turn on.
+local function Looking(level, looted)
+	if not looted or FreeForAll() then return end
+	local now = GetTime()
+	if not look.latest or now - look.latest > LOOK_GAP then look.start = now end
+	look.latest = now
+	if now - look.start > PASS_AFTER then
+		local holder = First(level)
+		if holder then Moved(holder) end
+	end
+end
+
+-- Whether what we know is good to show now. Asks the keeper when it isn't, or soon won't be.
+local function Settled(level, looted)
+	local now = GetTime()
 	local keeper = Keeper()
 	if keeper == me then
-		if #here > 1 then Decide(guid, level, here) end
-		return c
+		if queue.from ~= me then Publish() end
+		Looking(level, looted)
+		return waiting == nil
 	end
-	if c.skinner and not Known(c.skinner) then c.skinner, c.since = nil, nil end
-	if #here < 2 and not c.skinner then return c end
+	local good = queue.from == keeper and queue.heard and not skinned
+	local age = good and now - queue.heard or math.huge
+	if age > RECHECK and now - asked >= RETRY then
+		asked = now
+		ns.SendSkin(("Q:%s:%d:%d"):format(keeper, level or 0, looted and 1 or 0))
+	end
+	return age < FRESH
+end
+
+-- Sends again what hasn't been confirmed yet
+local function Retry()
 	local now = GetTime()
-	c.since = c.since or now
-	local answered = c.skinner and c.heard and now - c.heard < RECHECK
-	if not answered and now - (c.asked or -ASK_GAP) >= ASK_GAP then
-		c.asked = now
-		while #here > 6 do table.remove(here) end   -- a message holds 255 characters
-		ns.SendSkin(("Q:%s:%s:%d:%s"):format(keeper, guid, level or 0, table.concat(here, ",")))
+	if waiting then
+		local units = GroupUnits()
+		for id in pairs(waiting.players) do
+			local unit = units[id]
+			if not members[id] or (unit and Ask(UnitIsConnected, unit) == false) then waiting.players[id] = nil end
+		end
+		if next(waiting.players) == nil or now >= waiting.until_ then
+			waiting = nil
+		elseif now - waiting.sent >= RETRY then
+			waiting.sent = now
+			SendQueue()
+		end
 	end
-	return c
+	if skinned then
+		if now - skinned.start > 30 then
+			skinned = nil
+		elseif now - skinned.sent >= RETRY then
+			skinned.sent = now
+			ns.SendSkin(("U:%s:%s"):format(me, skinned.token))
+		end
+	end
 end
 
 local function MarkSkinned(guid)
 	local c = Corpse(guid)
 	if c.done then return end
-	c.done = me
+	c.done = true
 	local npc = NpcID(guid)
 	if npc then ns.db.skinnable[npc] = true end
-	-- Taking your own turn was already counted when the corpse was given to you
-	c.doneSeq = c.skinner == me and c.seq or seq + 1
-	Bump(me, c.doneSeq)
 	if next(members) == nil then return end
-	SendSkinned(guid, c)
-	C_Timer.After(3, function() SendSkinned(guid, c) end)   -- once more, in case it was missed
+	if Keeper() == me then return Moved(me) end
+	skinCount = skinCount + 1
+	local now = GetTime()
+	skinned = { token = ns.session .. "." .. skinCount, sent = now, start = now }
+	ns.SendSkin(("U:%s:%s"):format(me, skinned.token))
 end
 
 ---------------------------------------------------------------------------
@@ -268,40 +324,47 @@ function ns.OnSkinMessage(sender, msg)
 		Bump(id, tonumber(theirLast))
 		seq = math.max(seq, tonumber(theirSeq))
 		if ask == "1" then Announce(false, true) end
+		if Keeper() == me and next(members) then Publish() end
 	elseif kind == "Q" then
-		local keeper, guid, level, here = rest:match("^([^:]+):([^:]+):(%-?%d+):([^:]+)$")
+		local keeper, level, looted = rest:match("^([^:]+):(%-?%d+):(%d)$")
 		if keeper ~= me then return end
-		if Keeper() ~= me then
-			-- We disagree about who is here: compare notes, and they'll ask again
-			return Announce(true, true)
+		-- Not the keeper after all: we disagree about who is here. Compare notes; they'll ask again.
+		if Keeper() ~= me or next(members) == nil then return Announce(true, true) end
+		local version = queue.from == me and queue.version
+		if queue.from ~= me then Publish() end
+		Looking(tonumber(level), looted == "1")
+		if queue.version == version then SendQueue() end   -- a new one was already sent
+	elseif kind == "S" then
+		local keeper, version, token, text = rest:match("^([^:]+):(%d+):([^:]+):(.+)$")
+		if not keeper or keeper == me then return end
+		if keeper ~= Keeper() then
+			if not members[keeper] then Announce(true, true) end
+			return
 		end
-		local ids = {}
-		for id in here:gmatch("[^,]+") do table.insert(ids, id) end
-		local before = corpses[guid]
-		local had = before and before.skinner
-		local c = Decide(guid, tonumber(level), ids)
-		if c.done then
-			SendSkinned(guid, c)
-		elseif c.skinner and c.skinner == had then
-			SendTurn(guid, c)   -- a new turn was already sent
+		local list = {}
+		for id, skill, theirLast in text:gmatch("([^=,]+)=(%d+)=(%d+)") do
+			table.insert(list, { id = id, skill = tonumber(skill), last = tonumber(theirLast) })
+			Bump(id, tonumber(theirLast))
 		end
-	elseif kind == "T" then
-		local keeper, guid, skinner, n, age = rest:match("^([^:]+):([^:]+):([^:]+):(%d+):(%d+)$")
-		if not keeper or keeper == me or keeper ~= Keeper() then return end
-		n = tonumber(n)
-		Bump(skinner, n)
-		if not Known(skinner) then return Announce(true, true) end
-		local c = corpses[guid] or Corpse(guid)
-		c.skinner, c.seq, c.heard = skinner, n, GetTime()
-		c.time = c.heard - tonumber(age)
+		queue = { from = keeper, version = tonumber(version), text = text, list = list, heard = GetTime() }
+		waiting = nil
+		if skinned and skinned.token == token then skinned = nil end
+		ns.SendSkin(("A:%s:%s:%s"):format(keeper, me, version))
+	elseif kind == "A" then
+		local keeper, id, version = rest:match("^([^:]+):([^:]+):(%d+)$")
+		if keeper == me and waiting and tonumber(version) == queue.version then
+			waiting.players[id] = nil
+			if next(waiting.players) == nil then waiting = nil end
+		end
 	elseif kind == "U" then
-		local guid, skinner, n = rest:match("^([^:]+):([^:]+):(%d+)$")
-		if guid and skinner ~= me then
-			local c = Corpse(guid)
-			c.done, c.doneSeq = skinner, tonumber(n)
-			local npc = NpcID(guid)
-			if npc then ns.db.skinnable[npc] = true end
-			Bump(skinner, c.doneSeq)
+		local id, token = rest:match("^([^:]+):([^:]+)$")
+		if not id or id == me or Keeper() ~= me or not members[id] then return end
+		lastToken = token
+		if handled[id] == token then
+			SendQueue()   -- they missed our answer
+		else
+			handled[id] = token
+			Moved(id)
 		end
 	end
 end
@@ -309,8 +372,8 @@ end
 local rosterTimer
 local function RosterChanged()
 	if not IsInGroup() then
-		wipe(members); wipe(last); wipe(corpses)
-		seq, told = 0, nil
+		wipe(members); wipe(last); wipe(corpses); wipe(handled)
+		seq, told, queue, waiting, skinned, look = 0, nil, { list = {} }, nil, nil, {}
 		return
 	end
 	local units, complete = GroupUnits()
@@ -318,6 +381,7 @@ local function RosterChanged()
 		for id in pairs(members) do
 			if not units[id] then members[id] = nil end
 		end
+		if me and next(members) and Keeper() == me then Publish() end
 	end
 	if rosterTimer then return end
 	rosterTimer = C_Timer.NewTimer(2, function()
@@ -326,7 +390,10 @@ local function RosterChanged()
 	end)
 end
 ns.On("GROUP_ROSTER_UPDATE", RosterChanged)
-ns.On("SKILL_LINES_CHANGED", function() Announce(false) end)
+ns.On("SKILL_LINES_CHANGED", function()
+	Announce(false)
+	if me and told and next(members) and Keeper() == me then Publish() end
+end)
 
 ---------------------------------------------------------------------------
 -- Noticing our own skinning. The loot window that follows names the corpse; if it doesn't, it's
@@ -374,7 +441,7 @@ end)
 -- The banner
 ---------------------------------------------------------------------------
 
-local banner, moving, shownUntil
+local banner, moving, shownUntil, unsettled
 
 local function Place()
 	local p = ns.db.skinPoint
@@ -458,37 +525,44 @@ local function ShowFor(unit)
 		Show(BLUE, "Anyone can skin this", name .. hint .. " |cff999999- Free For All|r")
 		return true
 	end
-	local c = Assign(guid, Ask(UnitLevel, unit))
+	local c = Corpse(guid)
 	c.line = line or c.line
-	if c.done then return false end
-	if not c.skinner then
-		if not c.since then return false end
-		-- Waiting for the keeper; most answers come before this shows
-		if GetTime() - c.since > 0.4 then
-			local keeper = members[Keeper()]
-			Show(GRAY, "Checking whose turn...", name .. hint .. (keeper and " |cff999999- asking " .. keeper.name .. "|r" or ""))
+	local level = Ask(UnitLevel, unit)
+	if not Settled(level, line) then
+		-- Take an old answer down at once; say we're checking only if it takes a moment
+		local units, near = GroupUnits(), false
+		for id in pairs(members) do near = near or Near(id, units) end
+		if not near then return false end
+		unsettled = unsettled or GetTime()
+		if GetTime() - unsettled > 0.4 then
+			Show(GRAY, "Checking whose turn...", name .. hint)
+		elseif banner then
+			banner:Hide()
 		end
 		return true
 	end
-	if GetTime() - c.time > OPEN_AFTER then
-		Show(BLUE, "Anyone can skin this", name .. hint .. " |cff999999- its turn ran out|r")
-	elseif c.skinner == me then
+	unsettled = nil
+	local first = First(level)
+	if not first then return false end
+	if first == me then
 		Show(GREEN, "Your turn to skin", name .. hint)
 	else
-		local who = members[c.skinner]
+		local who = members[first]
 		if not who then return false end
-		Show(RED, ns.ClassColor(who.class) .. who.name .. "|r skins this one", name .. hint .. " |cff999999- leave it for them|r")
+		Show(RED, ns.ClassColor(who.class) .. who.name .. "|r skins next", name .. hint .. " |cff999999- leave it for them|r")
 	end
 	return true
 end
 
 local function Tick()
+	Retry()
 	if moving then return end
 	if ns.db.skinning and me and next(members) and told and IsInGroup() then
 		if ShowFor("mouseover") or ShowFor("target") then return end
-		-- A corpse that was just skinned: take the banner down now
+		unsettled = nil
+		-- The turn may have moved on since the banner went up, or the corpse was just skinned
 		local guid = CorpseOf("target")
-		if guid and corpses[guid] and corpses[guid].done then shownUntil = 0 end
+		if waiting or skinned or (guid and corpses[guid] and corpses[guid].done) then shownUntil = 0 end
 	else
 		shownUntil = 0
 	end
