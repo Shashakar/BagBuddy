@@ -6,7 +6,7 @@
 --   D:<hash>:<i>:<n>:<..>  part i of n of a snapshot, by whisper to whoever asked
 --   H:<hash>:<session>:<recipe hash>  (session marks our own messages; recipes travel apart)
 --   Q / F:<hash>:<i>:<n>:<..>  the same as R and D, for recipes
--- Skinning turns travel on their own prefix, BagBuddySkin: see Skinning.lua
+-- Skinning turns travel on their own prefix, BagBuddySkin2: see Skinning.lua
 local _, ns = ...
 
 local PREFIX = "BagBuddy"
@@ -71,7 +71,7 @@ end
 
 -- Skinning turns have their own prefix and queue: the game limits how fast each prefix may send, and
 -- a turn stuck behind someone's bags would come too late
-local SKIN_PREFIX = "BagBuddySkin"
+local SKIN_PREFIX = "BagBuddySkin2"   -- 1.6.1 used BagBuddySkin, with other messages
 local skinQueue = {}
 local skinSending = false
 

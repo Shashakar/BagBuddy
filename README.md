@@ -13,10 +13,10 @@ See what a friend or family member is wearing, carrying, questing on and able to
   - *Professions*: their profession levels, and every recipe they know in its difficulty color (orange, yellow, green, gray), with how many they can make right now from what's in their bags or which reagent they're short of. Hover a recipe for its reagents, have and need. Recipes are shared once they've opened that profession's window.
 - **Gear checkup.** Next to their gear: broken or nearly broken items (also outlined red or orange), empty slots, unspent talent points, and spells they've learned but haven't put on an action bar (the ones their spellbook glows).
 - **Quest givers.** With QuestieDB installed, hovering an NPC shows the quests they still need from it (`Turtle Jerry needs: ...`, with `at level N` when they're too low) and the quests they can turn in there.
-- **Skinning turns.** When two or more skinners in the group run BagBuddy (1.6.1 or later, all of you), a banner on screen says who skins the corpse you're targeting or pointing at: *Your turn to skin* in green, or *Turtle Jerry skins this one* in red.
-  - Under Free For All it says anyone can. Under every other loot rule (Round Robin, Group Loot, Need Before Greed, Master Looter) you take turns: each corpse goes to whoever has gone longest without one.
-  - Skinners who are far away, offline or too low in skill for that corpse are passed over. A corpse not skinned within a minute is open to anyone.
-  - One player's BagBuddy decides the turns and the others ask it, so you always see the same answer. *Checking whose turn...* means the answer hasn't arrived yet.
+- **Skinning turns.** When two or more skinners in the group run BagBuddy (1.6.2 or later, all of you), a banner on screen says who skins the corpse you're targeting or pointing at: *Your turn to skin* in green, or *Turtle Jerry skins next* in red.
+  - Under Free For All it says anyone can. Under every other loot rule (Round Robin, Group Loot, Need Before Greed, Master Looter) you take turns: whoever has gone longest without skinning is next, whichever corpse that is, and the turn moves on as soon as they've skinned.
+  - Skinners who are far away, offline or too low in skill for that corpse are passed over. If nobody skins for a minute while a looted corpse is waiting, the turn passes on.
+  - One player's BagBuddy keeps the turns and the others ask it, so you always see the same answer. *Checking whose turn...* means the answer hasn't arrived yet.
   - The game lets anyone skin any looted corpse, so this is a reminder, not a lock.
   - The first time you meet a kind of creature the banner waits until the corpse is looted, because that's when the game says it can be skinned. After that it shows as soon as the creature dies.
   - `/bud skin move` lets you drag the banner; `/bud skin` turns it off and takes you out of the turns.
